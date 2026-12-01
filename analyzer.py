@@ -1,6 +1,6 @@
-# analyzer.py — v50
+# analyzer.py — v51
+# v51 (2026-12-01): Recognize ticket links and preserve explicit registration links for duplicate review.
 # v50 (2026-11-27): Record model outcomes and provider retry times for the post queue.
-# v49 (2026-11-26): Resolve relative dates from publication dates and reject unsupported years.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
 #   ANALYZE_THINKING=0  PARSE_PAGES=1  USE_SCREEN=0  CHANNELS_PART=(пусто)
@@ -357,7 +357,7 @@ JSON-структура:
 - is_free = true ТОЛЬКО если бесплатен вход или участие в самом мероприятии для всех: "бесплатно", "free", "вход свободный", "вход свободен", "0 руб", "без оплаты"
 - Бесплатно С УСЛОВИЕМ — это НЕ is_free = true: "бесплатно для новых клиентов", "бесплатно первым 10", "по промокоду", "при покупке", "первое/пробное занятие бесплатно", "бесплатно для подписчиков / участников клуба / резидентов". Если цена при этом не указана — is_free = null; если указана — is_free = false и price
 - Слово "бесплатно" про подарок, консультацию, разбор, диагностику, дегустацию, бонус, раздатку — не делает само мероприятие бесплатным: решай по цене входа
-- is_free = false если указана любая цена (кроме 0), есть "купить билет", "билеты от", "стоимость", ссылка на продажу билетов (timepad/kassir/afisha/qtickets/ticketscloud/radario)
+- is_free = false если указана цена выше нуля или ссылка в посте предлагается именно для получения билетов на описанное мероприятие. Ссылка с подписью «Билеты» или «Подробности и билеты» означает платное событие, даже без слов «купить», «оплатить» и без суммы. Явное указание на бесплатный вход или бесплатные билеты имеет приоритет. По одному домену ссылки платность не определяй.
 - Если "билеты по ссылке" сопровождаются скидкой на билеты или промокодом на покупку, ставь is_free = false даже без суммы и на сайте самого организатора. Явно бесплатный вход или бесплатные билеты — is_free = true.
 - Одна только "регистрация" или "запись" (ссылка, бот, телефон) без цены и без слов о бесплатности — is_free = null: у бесплатных мероприятий тоже бывает регистрация
 - has_registration = true, если в посте предлагают или требуют записаться или зарегистрироваться на это событие; это отдельный признак вне зависимости от оплаты. Обычная ссылка на сайт, канал или покупку билета сама по себе не означает регистрацию.
@@ -503,6 +503,10 @@ async def analyze_post(text: str, post_date: str = '', categories: dict = {}, po
                 data = validate_analysis(data, text[:3000], post_date)
                 reg_link = (data.get('reg_link') or '').strip()
                 data['reg_link'] = reg_link if reg_link in post_links else None
+                if data['reg_link'] is None:
+                    candidates = [url for url, label in post_links.items() if label.strip().casefold() == 'регистрация']
+                    if len(candidates) == 1:
+                        data['reg_link'] = candidates[0]
                 data['has_registration'] = data.get('has_registration') is True or data['reg_link'] is not None
                 if data and isinstance(data.get('category_l2_arr'), list):
                     data['category_l2_arr'] = [x.lower() for x in data['category_l2_arr']]

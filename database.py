@@ -1,6 +1,6 @@
-# database.py — v13
+# database.py — v14
+# v14 (2026-12-01): Select stronger duplicate candidates for manual review.
 # v13 (2026-11-20): Persist registration requirements and verified post links.
-# v12 (2026-11-20): Persist pass cursors and qualified outcomes; scope early duplicates to city and venue.
 # Earlier versions: archive/versions_history.md.
 import os
 import json
@@ -488,6 +488,21 @@ def _dup_title_terms(column: str) -> str:
         ORDER BY 1)"""
 
 
+def _dup_registration_key(column: str) -> str:
+    # Keep the host and a route to one event. Tracking on Timepad cannot change its event ID.
+    return f"""CASE WHEN {column} ~* '^https?://[a-z0-9.-]+[.]timepad[.]ru/event/[0-9]+([/?#]|$)'
+        THEN substring(lower({column}) from '^https?://([a-z0-9.-]+[.]timepad[.]ru/event/[0-9]+)')
+        WHEN {column} ~* '^https?://[a-z0-9.-]+/(event|events)/[^/?#]+'
+        THEN rtrim(regexp_replace(split_part({column}, '#', 1), '^https?://', '', 'i'), '/')
+        ELSE NULL END"""
+
+
+def _dup_name_words(column: str) -> str:
+    generic = "'бесплатно','бесплатный','бесплатная','мероприятие','мероприятий','фестиваль','выставка','экскурсия','спектакль','регистрация','современный','современная','исторический','посвященный','новогодний','коллекция','программа'"
+    return f"""ARRAY(SELECT DISTINCT word FROM unnest(string_to_array({_dup_text_key(column)}, ' ')) AS t(word)
+        WHERE length(word) >= 8 AND word NOT IN ({generic}) AND word ~ '[a-zа-я]')"""
+
+
 def find_dup_candidates(event_id: int, limit: int, min_score: float,
                         only_checked: bool = False, supplemental: bool = False):
     """Nearest events by meaning inside the same day and city.
@@ -512,10 +527,12 @@ def find_dup_candidates(event_id: int, limit: int, min_score: float,
                        split_part(COALESCE(e.source_url, ''), '#', 1) AS post_url,
                        v.vec AS vec, v.model AS vector_model,
                        {_dup_text_key('e.location')} AS place_key,
+                       {_dup_registration_key('e.reg_link')} AS registration_key,
+                       {_dup_name_words('e.title')} AS name_words,
                        {_dup_text_key('e.title')} AS title_key,
                        {_dup_title_terms('e.title')} AS title_terms
                 FROM events e
-                JOIN event_vectors v ON v.event_id = e.id
+                LEFT JOIN event_vectors v ON v.event_id = e.id
                 WHERE e.id = %s
                   AND (COALESCE(e.is_ignored, false) = false OR e.ignored_reason = 'queue')
             ),
@@ -538,20 +555,24 @@ def find_dup_candidates(event_id: int, limit: int, min_score: float,
                 JOIN dup_group_items mj ON mj.group_id = mi.group_id AND COALESCE(mj.reason, '') <> 'excluded'
             ), eligible AS (
             SELECT e.id, e.title, e.date, e.time, e.location, e.address, e.price, e.description,
-                   (1 - (v.vec <=> me.vec)) AS score,
+                   CASE WHEN v.model = me.vector_model THEN 1 - (v.vec <=> me.vec) END AS score,
                    (length(me.place_key) >= 6
                     AND me.place_key <> {_dup_text_key('me.city')}
                     AND me.place_key NOT IN ('онлайн', 'online', 'весь город')
                     AND {_dup_text_key('e.location')} = me.place_key) AS same_place,
                    me.city AS candidate_city,
+                   me.tm AS my_time,
+                   me.registration_key AS my_registration,
+                   {_dup_registration_key('e.reg_link')} AS registration_key,
+                   ARRAY(SELECT unnest(me.name_words) INTERSECT SELECT unnest({_dup_name_words('e.title')})
+                         EXCEPT SELECT unnest({_dup_name_words('e.location')})) AS shared_names,
                    me.title_key AS my_title_key, me.title_terms AS my_title_terms,
                    {_dup_text_key('e.title')} AS title_key,
                    {_dup_title_terms('e.title')} AS title_terms
             FROM events e
-            JOIN event_vectors v ON v.event_id = e.id
+             LEFT JOIN event_vectors v ON v.event_id = e.id
             CROSS JOIN me
             WHERE e.id <> me.id
-              AND v.model = me.vector_model
               AND e.date = me.date
               AND COALESCE(NULLIF(e.city_parsed->>0, ''), NULLIF(e.city, '')) IS NOT DISTINCT FROM me.city
               AND (COALESCE(e.is_ignored, false) = false OR e.ignored_reason = 'queue')
@@ -599,19 +620,29 @@ def find_dup_candidates(event_id: int, limit: int, min_score: float,
             ), named AS (
                 SELECT eligible.*, ARRAY(
                     SELECT unnest(title_terms) INTERSECT SELECT unnest(my_title_terms)
-                ) AS shared_terms FROM eligible
+                 ) AS shared_terms,
+                 CASE WHEN my_time IS NOT NULL AND NULLIF(time, '') = my_time
+                      THEN CASE
+                        WHEN my_registration = registration_key THEN 'Та же регистрация, дата и время'
+                        WHEN (my_registration IS NULL OR registration_key IS NULL)
+                         AND same_place AND (cardinality(shared_names) > 0
+                             OR (length(title_key) >= 4 AND title_key = my_title_key))
+                        THEN 'Совпадают название, место, дата и время'
+                      END
+                 END AS review_reason
+                 FROM eligible
             )
-            SELECT id, title, date, time, location, address, price, description, score, same_place
+             SELECT id, title, date, time, location, address, price, description, score, same_place, review_reason
             FROM named
             WHERE CASE WHEN %s THEN
-                score < %s AND NULLIF(candidate_city, '') IS NOT NULL AND (
+                 review_reason IS NULL AND score < %s AND NULLIF(candidate_city, '') IS NOT NULL AND (
                     same_place OR
                     (cardinality(title_terms) > 0 AND title_key = my_title_key) OR
                     (cardinality(shared_terms) >= 2
                      AND 2 * cardinality(shared_terms) >= least(cardinality(title_terms), cardinality(my_title_terms)))
                 )
-                ELSE score >= %s END
-            ORDER BY CASE WHEN %s THEN same_place ELSE false END DESC, score DESC, id
+                 ELSE review_reason IS NOT NULL OR score >= %s END
+             ORDER BY (review_reason IS NOT NULL) DESC, CASE WHEN %s THEN same_place ELSE false END DESC, score DESC NULLS LAST, id
             LIMIT %s
         """, (event_id, bool(only_checked), bool(supplemental), min_score,
               min_score, bool(supplemental), limit))

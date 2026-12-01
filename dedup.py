@@ -1,9 +1,8 @@
-# dedup.py — v6
+# dedup.py — v7
+# v7 (2026-12-01): Send matching registration or named-event candidates straight to manual review.
 # v6 — Bounded supplemental checks, manual approval and clear admin notifications.
 # Requires migration_20261109_dup_extra_review.sql. Updated 09.11.2026.
-# v5 — task 56: in the report of the OLD-events check the line «векторов N» showed the parser pass counter and so
-#      was always 0 — run_old() counts the vectors it builds in another one. Numbers only, nothing else changed.
-#      22.10.2026
+# Earlier versions: archive/versions_history.md.
 #
 # Earlier versions: archive/versions_history.md.
 # GitHub secrets:   CF_ACCOUNT_ID, CF_AI_TOKEN
@@ -301,7 +300,10 @@ async def _check_pairs(event_id: int, ev: dict, day: str, city, budget: int,
         score = float(cand.get('score') or 0)
         by_ai = False
         reason = ''
-        if not supplemental and score >= st['hi']:
+        review_reason = cand.get('review_reason')
+        if review_reason:
+            reason = review_reason
+        elif not supplemental and score >= st['hi']:
             STATS['pairs_hi'] += 1
             reason = f"похожесть {score:.2f}"
         elif supplemental or score >= st['lo']:
@@ -337,7 +339,7 @@ async def _check_pairs(event_id: int, ev: dict, day: str, city, budget: int,
             continue
 
         res = db.create_or_join_group(day, city, event_id, cand['id'], score, by_ai, reason,
-                                      requires_review=supplemental)
+                                      requires_review=supplemental or bool(review_reason))
         if not res:
             complete = False
             _problem('База', 'не удалось сохранить группу дублей; проверка отложена')
@@ -371,6 +373,7 @@ async def process(event_id: int, ev: dict):
 
         vecs = await embed([event_text(ev)])
         if not vecs:
+            await _check_pairs(event_id, ev, day, city, st['ai_budget'], only_checked=False)
             return
         if not db.save_event_vector(event_id, vecs[0], DUP_MODEL):
             return
