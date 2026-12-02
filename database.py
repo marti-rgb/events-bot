@@ -1,10 +1,11 @@
-# database.py — v14
+# database.py — v15
+# v15 (2026-12-02): Merge exact sessions atomically and retain unread channels across parser runs.
 # v14 (2026-12-01): Select stronger duplicate candidates for manual review.
-# v13 (2026-11-20): Persist registration requirements and verified post links.
 # Earlier versions: archive/versions_history.md.
 import os
 import json
 import logging
+import re
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
@@ -76,30 +77,55 @@ def mark_post_processed(channel: str, message_id: int):
     finally:
         conn.close()
 
-def event_exists(title: str, date: str, city=None, location=None) -> bool:
-    if not title or not date or not city or not location or not location.strip():
+def _session_times(value):
+    """Normalize single times and lists already saved by the parser."""
+    if not value:
+        return set()
+    parts = re.split(r',\s*', value.strip())
+    if not all(re.fullmatch(r'(?:[01]?\d|2[0-3]):[0-5]\d', part) for part in parts):
+        return set()
+    return {part.zfill(5) for part in parts}
+
+
+def _merge_exact_event(cur, event, city):
+    title, day, place = event.get('title'), event.get('date'), event.get('location')
+    if not title or not day or not city or not place or not place.strip():
         return False
-    conn = get_conn()
-    c = conn.cursor()
-    # patch 1: only visible events (published or queued) block saving; drafts/moderation/deleted/rejected/duplicates don't
-    c.execute('''
-        SELECT 1 FROM events WHERE title=%s AND date=%s
+
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (title, day))
+    cur.execute("""
+        SELECT id, time, added_by_user FROM events WHERE title=%s AND date=%s
         AND lower(btrim(COALESCE(NULLIF(city_parsed->>0, ''), city))) = lower(btrim(%s))
         AND lower(btrim(location)) = lower(btrim(%s))
         AND (COALESCE(is_ignored, false) = false OR ignored_reason = 'queue')
-    ''', (title, date, city, location))
-    result = c.fetchone()
-    conn.close()
-    return result is not None
+        ORDER BY (added_by_user IS NULL) DESC, id LIMIT 1 FOR UPDATE
+    """, (title, day, city, place))
+    row = cur.fetchone()
+    if not row:
+        return False
+
+    incoming = _session_times(event.get('time'))
+    old = _session_times(row['time'])
+    if row['added_by_user'] is None and incoming - old and (old or not row['time']):
+        cur.execute('UPDATE events SET time = %s WHERE id = %s',
+                    (', '.join(sorted(old | incoming)), row['id']))
+    return True
+
 
 def save_event(event: dict):
-    """v5: returns the id of the saved event, or None. The parser keeps using it as a yes/no check."""
+    """Return a new event ID, or None for a post handled by an existing card."""
     city = (event.get('city_parsed') or [None])[0] or event.get('city')
-    if event_exists(event.get('title', ''), event.get('date', ''), city, event.get('location')):
-        return None
     conn = get_conn()
     c = conn.cursor()
     try:
+        # A retry after saving the original source cannot apply its data to another card.
+        c.execute("""
+            SELECT 1 FROM events WHERE source_url = %s
+              AND ignored_reason IS DISTINCT FROM 'manual'
+        """, (event.get('source_url'),))
+        if c.fetchone() or _merge_exact_event(c, event, city):
+            conn.commit()
+            return None
         logging.info(f"categories before save: {event.get('category_l1_arr')} / {event.get('category_l2_arr')}")
         logging.info(f"saving arr: {event.get('category_l1_arr')} / {event.get('category_l2_arr')}")
         event['category_l1_arr'] = json.dumps(event.get('category_l1_arr', []), ensure_ascii=False)
@@ -1100,26 +1126,51 @@ class ParserPass:
 
     def begin(self, channels, backup):
         with self.conn.cursor() as c:
-            c.execute("SELECT *, completed_at >= date_trunc('day',now() AT TIME ZONE 'Europe/Moscow') AT TIME ZONE 'Europe/Moscow' AS done_today FROM parser_passes WHERE scope=%s", (self.scope,))
+            c.execute("""
+                SELECT *, completed_at >= day_start AS done_today, started_at >= day_start AS started_today
+                FROM parser_passes CROSS JOIN
+                    (SELECT date_trunc('day',now() AT TIME ZONE 'Europe/Moscow') AT TIME ZONE 'Europe/Moscow' AS day_start) d
+                WHERE scope=%s
+            """, (self.scope,))
             row = c.fetchone()
-            if row and row['completed_at'] is None:
+            if row and row['completed_at'] is None and row['channels'] and (
+                row['next_index'] < len(row['channels']) or row['started_today']
+            ):
                 self.next_index = row['next_index']
                 self.channels = row['channels']
+                self.retry_channels = row['retry_channels']
                 self.conn.commit()
                 return self.channels
             if row and backup and row['done_today']:
+                self.conn.commit()
                 return None
-            c.execute("INSERT INTO parser_passes(scope,channels,next_index,completed_at) VALUES (%s,%s::jsonb,0,NULL) ON CONFLICT(scope) DO UPDATE SET channels=excluded.channels,next_index=0,completed_at=NULL,started_at=now(),updated_at=now()", (self.scope,json.dumps(channels)))
+            c.execute("""
+                INSERT INTO parser_passes(scope,channels,next_index,completed_at,retry_channels)
+                VALUES (%s,%s::jsonb,0,NULL,'[]'::jsonb)
+                ON CONFLICT(scope) DO UPDATE SET channels=excluded.channels,next_index=0,
+                    completed_at=NULL,started_at=now(),updated_at=now(),retry_channels='[]'::jsonb
+            """, (self.scope,json.dumps(channels)))
         self.conn.commit()
         self.next_index = 0
         self.channels = channels
+        self.retry_channels = []
         return channels
 
-    def advance(self, index):
+    def advance(self, index, *, failed=None, recovered=None):
+        retries = list(self.retry_channels)
+        if failed is not None and failed not in retries:
+            retries.append(failed)
+        if recovered in retries:
+            retries.remove(recovered)
+
         with self.conn.cursor() as c:
-            c.execute("UPDATE parser_passes SET next_index=%s,updated_at=now(),completed_at=CASE WHEN %s>=jsonb_array_length(channels) THEN now() ELSE NULL END WHERE scope=%s", (index,index,self.scope))
+            c.execute("""
+                UPDATE parser_passes SET next_index=%s, updated_at=now(), retry_channels=%s::jsonb,
+                    completed_at=CASE WHEN %s THEN now() ELSE NULL END WHERE scope=%s
+            """, (index,json.dumps(retries),index>=len(self.channels) and not retries,self.scope))
         self.conn.commit()
         self.next_index = index
+        self.retry_channels = retries
 
     def __exit__(self, *args):
         if self.conn:
