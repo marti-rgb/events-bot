@@ -1,6 +1,7 @@
-# parser.py — v57
+# parser.py — v58
+# v58 (2026-12-02): Resume unread channels and apply the last valid stop tags.
 # v57 (2026-11-27): Continue channel traversal after Telegram read failures and report affected channels together.
-# v56 (2026-11-27): Send new review links once and resume unfinished retries on the backup run.
+# Earlier versions: archive/versions_history.md.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
 #   ANALYZE_THINKING=0  PARSE_PAGES=1  USE_SCREEN=0  CHANNELS_PART=(пусто)
@@ -8,7 +9,9 @@
 #   DUP_ON=1 — поиск дублей (0 — выключить, парсер работает как раньше)
 #   DUP_MODEL=@cf/baai/bge-m3   DUP_FILL_MAX=400 — сколько старых мероприятий получает вектор за прогон
 import asyncio
+import json
 import logging
+from itertools import chain
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -20,6 +23,7 @@ from database import log_parse, start_parse_session, finish_parse_session, Parse
 from database import mark_post_processed, save_event, log_rejected_post
 from database import load_categories_db, save_categories_db
 import post_retries
+from database import get_setting, set_setting
 from sheets_config import load_channels, load_keywords, load_categories, match_category_l2, load_stop_tags, UNAVAILABLE_CHANNELS, CATEGORIES_FALLBACK
 from notify import notify
 import os
@@ -416,6 +420,23 @@ async def load_categories_safe() -> dict:
     return cats
 
 
+async def load_stop_tags_safe():
+    tags = load_stop_tags()
+    if tags is not None:
+        if not set_setting('parser_stop_tags_cache', json.dumps(tags, ensure_ascii=False)):
+            await notify('⚠️ Парсер прочитал стоп-теги, но не смог обновить их запасную копию.')
+        return tags
+
+    try:
+        cached = json.loads(get_setting('parser_stop_tags_cache', '') or 'null')
+    except (TypeError, ValueError):
+        cached = None
+    if isinstance(cached, list) and all(isinstance(tag, str) and tag for tag in cached):
+        await notify('⚠️ Лист «Стоп-теги» не загрузился. Парсер использует последнюю сохранённую копию.')
+        return cached
+    raise RuntimeError('Лист «Стоп-теги» недоступен, запасной копии нет. Посты оставлены для следующего запуска.')
+
+
 async def _run_parser_pass(progress, deadline, all_channels):
     logging.info("Начинаем парсинг через t.me/s/...")
     CHANNELS = all_channels
@@ -441,7 +462,7 @@ async def _run_parser_pass(progress, deadline, all_channels):
         return None
     FILTER_KEYWORDS = load_keywords()
     CATEGORIES = await load_categories_safe()  # patch 1 (v49)
-    STOP_TAGS = load_stop_tags()
+    STOP_TAGS = await load_stop_tags_safe() if CHANNELS else []
     
     logging.info(f"Каналов: {len(CHANNELS)}, ключевых слов: {len(FILTER_KEYWORDS)}")
     if PARSE_SINCE:
@@ -459,19 +480,23 @@ async def _run_parser_pass(progress, deadline, all_channels):
     github_run_url = f"https://github.com/marti-rgb/events-bot/actions/runs/{github_run_id}" if github_run_id else None
     session_id = start_parse_session(github_run_id, github_run_url)
     
+    pending_reads = list(progress.retry_channels)
+    unread_count = len(CHANNELS) - progress.next_index + len(pending_reads)
+    if not CHANNELS:
+        progress.advance(0)
+    unread = ((idx, False) for idx in range(progress.next_index, len(CHANNELS)))
+    retries = ((idx, True) for idx in pending_reads)
     async with httpx.AsyncClient() as client:
-        for idx in range(progress.next_index, len(CHANNELS)):
+        for idx, retry in chain(unread, retries):
             channel_config = CHANNELS[idx]
+            channel = channel_config['channel']
             if time.monotonic() >= deadline:
-                left = len(CHANNELS) - idx
                 logging.warning(
-                    f"Мягкая остановка по времени (лимит {MAX_RUN_MINUTES} мин). "
-                    f"Необработанных каналов: {left} из {len(CHANNELS)}, "
-                    f"первый из них — @{channel_config['channel']}"
+                    'Мягкая остановка по времени (лимит %s мин). Не завершено чтение %s каналов, первый — @%s',
+                    MAX_RUN_MINUTES, unread_count, channel,
                 )
                 break
-            channel = channel_config['channel']
-            logging.info(f"Парсим @{channel}...")
+            logging.info('Парсим @%s%s', channel, ' (повтор чтения)' if retry else '')
             fetched, processed, saved, skipped, error, deferred, read_error = await parse_channel(
                 client, channel_config, FILTER_KEYWORDS, CATEGORIES, STOP_TAGS,
             )
@@ -480,12 +505,17 @@ async def _run_parser_pass(progress, deadline, all_channels):
             total_saved += saved
             total_skipped += skipped
             total_error += error + deferred
-            progress.advance(idx + 1)
+            if retry:
+                if not read_error:
+                    progress.advance(progress.next_index, recovered=idx)
+            else:
+                progress.advance(idx + 1, failed=idx if read_error else None)
             if read_error:
                 channel_read_errors.append(f'@{channel} — {read_error}')
             else:
                 channels_done += 1
-            logging.info(f"@{channel}: получено {fetched}, обработано {processed}, сохранено {saved}")
+            unread_count -= 1
+            logging.info('@%s: получено %s, обработано %s, сохранено %s', channel, fetched, processed, saved)
             await asyncio.sleep(2)
 
     if channel_read_errors:
@@ -608,7 +638,7 @@ async def _retry_settings(channels=None):
     channels = load_channels() if channels is None else channels
     if not channels:
         raise RuntimeError('Список каналов не загружен')
-    return channels, load_keywords(), await load_categories_safe(), load_stop_tags()
+    return channels, load_keywords(), await load_categories_safe(), await load_stop_tags_safe()
 
 
 async def run_parser():
@@ -655,5 +685,6 @@ async def run_parser():
         if manual_replay:
             await notify(f'⚠️ Повторный разбор остановлен: {type(exc).__name__}')
         else:
-            await notify(f'⚠️ Запуск парсера прерван. Ход обхода сохранён: {type(exc).__name__}')
+            detail = str(exc) if isinstance(exc, RuntimeError) and str(exc).startswith(('Лист «Стоп-теги»', 'Список каналов')) else type(exc).__name__
+            await notify(f'⚠️ Запуск парсера прерван. Ход обхода сохранён: {detail}')
         raise
