@@ -1,6 +1,7 @@
-# sheets_config.py — v4
+# sheets_config.py — v5
+# v5 (2026-12-02): Require an explicit channel status and distinguish an unreadable stop-tag sheet.
 # v4 (2026-11-20): Recognize the city column at index zero.
-# v3 — CATEGORIES_FALLBACK: the 16 sections built into the code, last resort when neither the Google sheet nor the database copy answered (patch 1, 14.10.2026). Updated 14.10.2026
+# Earlier versions: archive/versions_history.md.
 import os
 import httpx
 import logging
@@ -27,6 +28,7 @@ def load_channels() -> list[dict]:
         # logging.info(f"Заголовки листа Каналы: {header}")
         channel_idx = header.index('channel')
         city_idx = header.index('город') if 'город' in header else None
+        status_idx = header.index('статус')
         
         channels = []
         for row in rows[1:]:
@@ -35,10 +37,8 @@ def load_channels() -> list[dict]:
             channel = row[channel_idx].strip()
             if not channel:
                 continue
-            city = row[city_idx].strip() if city_idx is not None and len(row) > city_idx else 'Москва'
-
-            status_idx = header.index('статус') if 'статус' in header else None
-            status = row[status_idx].strip().lower() if status_idx is not None and len(row) > status_idx else 'активный'
+            city = (row[city_idx].strip() if city_idx is not None and len(row) > city_idx else '') or 'Москва'
+            status = row[status_idx].strip().lower() if len(row) > status_idx else ''
             if status != 'активный':
                 continue
             channels.append({
@@ -114,14 +114,16 @@ def match_category_l2(groq_l2: str, categories: dict, l1: str) -> str:
             return l2
     return groq_l2
 
-def load_stop_tags() -> list[str]:
+def load_stop_tags() -> list[str] | None:
     try:
         rows = get_sheet_csv('Стоп-теги')
-        if not rows:
-            return []
+        heading = rows[0][0].strip() if rows and rows[0] else ''
+        if not heading or heading.startswith(('<', '/*', 'google.visualization.')):
+            logging.error('Стоп-теги: лист не содержит заголовка')
+            return None
         tags = [row[0].strip().lower() for row in rows[1:] if row and row[0].strip()]
         logging.info(f"Загружено стоп-тегов: {len(tags)}")
         return tags
     except Exception as e:
         logging.error(f"Ошибка загрузки стоп-тегов: {e}")
-        return []
+        return None
