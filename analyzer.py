@@ -1,6 +1,7 @@
-# analyzer.py — v51
+# analyzer.py — v52
+# v52 (2026-12-02): Validate screen booleans and allow an empty subcategory list.
 # v51 (2026-12-01): Recognize ticket links and preserve explicit registration links for duplicate review.
-# v50 (2026-11-27): Record model outcomes and provider retry times for the post queue.
+# Earlier versions: archive/versions_history.md.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
 #   ANALYZE_THINKING=0  PARSE_PAGES=1  USE_SCREEN=0  CHANNELS_PART=(пусто)
@@ -410,8 +411,14 @@ async def screen_post(text: str, *, attempts=None) -> tuple[bool, str | None]:
                     if raw.startswith('json'):
                         raw = raw[4:]
                 data = json.loads(raw.strip())
+                decision = data.get('is_event') if isinstance(data, dict) else None
+                if isinstance(decision, str) and decision.strip().lower() in ('true', 'false'):
+                    decision = decision.strip().lower() == 'true'
+                if not isinstance(decision, bool):
+                    _model_attempt(attempts, f'{provider}/{model}', 'В ответе нет верного значения is_event')
+                    continue
                 _model_attempt(attempts, f'{provider}/{model}', 'Предварительный отбор завершён')
-                return bool(data.get('is_event', True)), f"{provider}/{model}"
+                return decision, f"{provider}/{model}"
             except json.JSONDecodeError as e:
                 _model_attempt(attempts, f'{provider}/{model}', 'Ошибка формата предварительного ответа')
                 logging.warning(f"screen_post JSON error {provider}/{model}: {e}")
@@ -512,7 +519,7 @@ async def analyze_post(text: str, post_date: str = '', categories: dict = {}, po
                     data['category_l2_arr'] = [x.lower() for x in data['category_l2_arr']]
                 if data and categories:
                     valid_l2 = [l2.lower() for l1_vals in categories.values() for l2 in l1_vals]
-                    data['category_l2_arr'] = [x for x in data.get('category_l2_arr', []) if x in valid_l2]
+                    data['category_l2_arr'] = [x for x in (data.get('category_l2_arr') or []) if x in valid_l2]
                 if data and categories:
                     # patch 2, 3 (v45): fit to the справочник; nothing fitted for an event -> the AI picks by meaning
                     valid_l1 = list(categories.keys())
