@@ -1,6 +1,6 @@
-# analyzer.py — v52
+# analyzer.py — v53
+# v53 (2026-12-08): Classify open contests and giveaways by their participation deadline.
 # v52 (2026-12-02): Validate screen booleans and allow an empty subcategory list.
-# v51 (2026-12-01): Recognize ticket links and preserve explicit registration links for duplicate review.
 # Earlier versions: archive/versions_history.md.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
@@ -20,7 +20,7 @@ def validate_analysis(data, source_text=None, published_date=''):
     from datetime import date
     if not isinstance(data, dict):
         raise ValueError('Model result must be an object')
-    for key in ('is_event', 'is_free', 'for_children', 'has_registration'):
+    for key in ('is_event', 'is_free', 'for_children', 'has_registration', 'is_contest_or_giveaway'):
         v = data.get(key)
         if isinstance(v, str) and v.strip().lower() in ('true', 'false'):
             data[key] = v.strip().lower() == 'true'
@@ -38,6 +38,16 @@ def validate_analysis(data, source_text=None, published_date=''):
     raw_date = data.get('date')
     if data['is_event'] and source_text is not None:
         data['date'] = validate_source_date(data, source_text, published_date)
+        if data.get('is_contest_or_giveaway') is None and CONTEST_CATEGORY in (data.get('category_l1_arr') or []):
+            data['is_contest_or_giveaway'] = True
+        if data.get('is_contest_or_giveaway') is True:
+            deadline = date.fromisoformat(data['date']) if data['date'] else None
+            explicitly_dated = deadline is not None and (
+                data.get('relative_date') in ('today', 'tomorrow') or has_explicit_calendar_day(source_text, deadline)
+            )
+            if not explicitly_dated or deadline < datetime.now(timezone(timedelta(hours=3))).date():
+                data['is_event'] = False
+                data['date'] = None
     if data.get('date'):
         date.fromisoformat(data['date'])
     if data['is_event']:
@@ -91,6 +101,7 @@ import json
 import time
 import logging
 from email.utils import parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
 from database import log_parse
 from openai import OpenAI
 
@@ -315,6 +326,16 @@ def _pick_l1(post_text: str, data: dict, valid_l1: list, attempts=None):
         break
     return None
 
+CONTEST_CATEGORY = 'Конкурсы и розыгрыши'
+CONTEST_RULES = (
+    'Анонс конкурса или розыгрыша — событие, если в посте ещё предлагают принять участие и указан последний день участия или приёма заявок. '
+    'Для таких анонсов этот срок считается конкретной датой, даже если отдельно дата проведения не названа. '
+    'Если указан срок участия и отдельно названа дата подведения итогов, датой события считай последний день участия. '
+    'Одна лишь дата итогов, вручения приза или мероприятия, билеты на которое разыгрывают, не заменяет срок участия. '
+    'Посты только с итогами, списком победителей или сообщением о закрытии приёма заявок пропускай. '
+    'Если конкурс или розыгрыш только упомянут внутри анонса другого мероприятия, разбирай само мероприятие.'
+)
+
 PROMPT_TEMPLATE = """Проанализируй пост из Telegram-канала. Верни ТОЛЬКО валидный JSON без markdown, без пояснений.
 Дата публикации поста: {post_date}
 Год этого поста: {post_year} — если в тексте события год не указан явно, используй именно {post_year} (кроме случая "неизвестен" — см. правило ниже)
@@ -325,6 +346,7 @@ PROMPT_TEMPLATE = """Проанализируй пост из Telegram-кана�
 JSON-структура:
 {{
   "is_event": true/false,
+  "is_contest_or_giveaway": true/false,
   "title": "информативное название мероприятия (минимум 5-6 слов, включая тип события). Например: 'Выставка современного искусства «Выбирай»', Не используй просто название без типа события. null если неизвестно",
   "date": "YYYY-MM-DD или null",
   "time": "HH:MM или null",
@@ -343,7 +365,7 @@ JSON-структура:
 }}
 Правила:
 - is_event = true только если это анонс конкретного мероприятия с датой или временем
-- is_event = false если пост про скидки, акции, распродажи, поступление товара, новинки
+- is_event = false если пост только про скидки, распродажи, промокоды, поступление товара или новинки
 - Если дата не указана явно в тексте — date = null
 - is_event = false если пост содержит несколько разных мероприятий без конкретного описания одного события
 - Дата публикации поста нужна ТОЛЬКО чтобы взять из неё год (см. "Год этого поста" выше), если в тексте есть день и месяц события, но нет года. НИКОГДА не используй дату публикации целиком как дату события. Если в тексте нет ни дня, ни месяца события — date = null, даже если известна дата публикации
@@ -372,7 +394,11 @@ JSON-структура:
 - category_l1_arr и category_l2_arr — ТОЛЬКО значения из предоставленного списка
 - is_event = false если пост описывает прошедшее мероприятие
 - is_event = false если пост является расписанием, заголовком, афишей без конкретного описания мероприятия
-- title должен быть информативным: содержать тип события (выставка, концерт, спектакль, лекция, мастер-класс и т.д.) + название. Минимум 5 слов. Не копируй заголовок поста дословно если он неинформативен"""
+- title должен быть информативным: содержать тип события (выставка, концерт, спектакль, лекция, мастер-класс и т.д.) + название. Минимум 5 слов. Не копируй заголовок поста дословно если он неинформативен
+
+""" + CONTEST_RULES + """
+Ставь is_contest_or_giveaway = true только у самостоятельного анонса конкурса или розыгрыша с открытым участием.
+Для такого анонса укажи последний день участия в date и выбери раздел «Конкурсы и розыгрыши», если он есть в справочнике."""
 
 SCREEN_PROMPT = """Определи: является ли этот пост анонсом конкретного предстоящего мероприятия с датой?
 
@@ -380,11 +406,13 @@ SCREEN_PROMPT = """Определи: является ли этот пост а�
 {text}
 
 Не является мероприятием:
-- скидки, акции, распродажи, поступление товара, новинки
+- скидки, распродажи, промокоды, поступление товара и новинки без отдельного события
 - прошедшие события
 - расписание или афиша без описания конкретного события
 - пост содержит несколько разных мероприятий без описания одного
 - нет конкретной даты проведения
+
+""" + CONTEST_RULES + """
 
 Ответь ТОЛЬКО валидным JSON без пояснений:
 {{"is_event": true}} или {{"is_event": false}}"""
@@ -523,6 +551,9 @@ async def analyze_post(text: str, post_date: str = '', categories: dict = {}, po
                 if data and categories:
                     # patch 2, 3 (v45): fit to the справочник; nothing fitted for an event -> the AI picks by meaning
                     valid_l1 = list(categories.keys())
+                    if data['is_event'] and data.get('is_contest_or_giveaway') is True and CONTEST_CATEGORY in categories:
+                        data['category_l1_arr'] = [CONTEST_CATEGORY]
+                        data['category_l2_arr'] = []
                     fitted, left = _fit_l1(data.get('category_l1_arr'), valid_l1)
                     data['category_l1_arr'] = fitted
                     if not fitted and data.get('is_event'):
