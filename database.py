@@ -1,6 +1,6 @@
-# database.py — v15
-# v15 (2026-12-02): Merge exact sessions atomically and retain unread channels across parser runs.
-# v14 (2026-12-01): Select stronger duplicate candidates for manual review.
+# database.py — v17
+# v17 (2026-12-13): Store schedule items, periods and stations.
+# v16 (2026-12-13): Approve queued duplicate groups in all-groups mode and count committed decisions.
 # Earlier versions: archive/versions_history.md.
 import os
 import json
@@ -94,7 +94,7 @@ def _merge_exact_event(cur, event, city):
 
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (title, day))
     cur.execute("""
-        SELECT id, time, added_by_user FROM events WHERE title=%s AND date=%s
+        SELECT id, time, added_by_user FROM events WHERE title=%s AND date=%s AND date_end IS NULL
         AND lower(btrim(COALESCE(NULLIF(city_parsed->>0, ''), city))) = lower(btrim(%s))
         AND lower(btrim(location)) = lower(btrim(%s))
         AND (COALESCE(is_ignored, false) = false OR ignored_reason = 'queue')
@@ -112,68 +112,124 @@ def _merge_exact_event(cur, event, city):
     return True
 
 
-def save_event(event: dict):
-    """Return a new event ID, or None for a post handled by an existing card."""
+def _merge_exhibition(cur, event, city):
+    if not all((event.get('date_end'), event.get('location'), city, event.get('title'))):
+        return False
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                (event['title'].casefold(), city.casefold()))
+    cur.execute("""SELECT id FROM events WHERE lower(title)=lower(%s) AND lower(location)=lower(%s)
+                AND lower(coalesce(nullif(city_parsed->>0,''),city))=lower(%s)
+                AND added_by_user IS NULL AND NOT coalesce(is_ignored,false)
+                AND date_end >= %s AND date <= %s AND (date=%s OR date_end=%s)
+                AND split_part(coalesce(source_url,''),'#',1) <> split_part(%s,'#',1) ORDER BY id LIMIT 2 FOR UPDATE""",
+                (event['title'], event['location'], city, event['date'], event['date_end'],
+                 event['date'], event['date_end'], event['source_url']))
+    rows = cur.fetchall()
+    if len(rows) != 1:
+        return False
+    cur.execute("""UPDATE events SET date=CASE WHEN date_start_inferred AND NOT %s THEN %s
+                WHEN NOT date_start_inferred AND %s THEN date ELSE least(date,%s) END,
+                date_start_inferred=date_start_inferred AND %s, date_end=%s,
+                free_dates=ARRAY(SELECT DISTINCT d FROM unnest(free_dates || %s::text[]) d WHERE d <= %s),
+                price=coalesce(%s,price), is_free=coalesce(%s,is_free) WHERE id=%s""",
+                (bool(event.get('date_start_inferred')), event['date'], bool(event.get('date_start_inferred')), event['date'],
+                 bool(event.get('date_start_inferred')), event['date_end'], event['free_dates'], event['date_end'],
+                 event.get('price'), event.get('is_free'), rows[0]['id']))
+    return True
+
+
+def _store_event(c, event):
+    event = dict(event)
     city = (event.get('city_parsed') or [None])[0] or event.get('city')
-    conn = get_conn()
-    c = conn.cursor()
-    try:
-        # A retry after saving the original source cannot apply its data to another card.
-        c.execute("""
-            SELECT 1 FROM events WHERE source_url = %s
-              AND ignored_reason IS DISTINCT FROM 'manual'
-        """, (event.get('source_url'),))
-        if c.fetchone() or _merge_exact_event(c, event, city):
-            conn.commit()
-            return None
-        logging.info(f"categories before save: {event.get('category_l1_arr')} / {event.get('category_l2_arr')}")
-        logging.info(f"saving arr: {event.get('category_l1_arr')} / {event.get('category_l2_arr')}")
-        event['category_l1_arr'] = json.dumps(event.get('category_l1_arr', []), ensure_ascii=False)
-        event['category_l2_arr'] = json.dumps(event.get('category_l2_arr', []), ensure_ascii=False)
-        event['city_parsed'] = json.dumps(event.get('city_parsed', []), ensure_ascii=False)
-        event.setdefault('has_registration', False)
-        event.setdefault('reg_link', None)
+    # A retry after saving the original source cannot apply its data to another card.
+    c.execute("""
+        SELECT 1 FROM events WHERE source_url = %s
+          AND ignored_reason IS DISTINCT FROM 'manual'
+    """, (event.get('source_url'),))
+    if c.fetchone():
+        return None
+    if _merge_exhibition(c, event, city) or ('#event-' not in event['source_url']
+            and not event.get('date_end') and _merge_exact_event(c, event, city)):
+        return None
+    logging.info(f"categories before save: {event.get('category_l1_arr')} / {event.get('category_l2_arr')}")
+    logging.info(f"saving arr: {event.get('category_l1_arr')} / {event.get('category_l2_arr')}")
+    event['category_l1_arr'] = json.dumps(event.get('category_l1_arr', []), ensure_ascii=False)
+    event['category_l2_arr'] = json.dumps(event.get('category_l2_arr', []), ensure_ascii=False)
+    event['city_parsed'] = json.dumps(event.get('city_parsed', []), ensure_ascii=False)
+    event.setdefault('date_start_inferred', False)
+    event.setdefault('metro', None)
+    event.setdefault('date_end', None)
+    event.setdefault('free_dates', [])
+    event.setdefault('has_registration', False)
+    event.setdefault('reg_link', None)
+    c.execute('''
+        INSERT INTO events (title, date, time, is_free, for_children, format, category_l1_arr, category_l2_arr,
+                            description, location, address, price, source_url, channel, city, model, city_parsed,
+                            has_registration, reg_link, metro, date_end, free_dates, date_start_inferred)
+        VALUES (%(title)s, %(date)s, %(time)s, %(is_free)s, %(for_children)s, %(format)s, %(category_l1_arr)s, %(category_l2_arr)s,
+                %(description)s, %(location)s, %(address)s, %(price)s, %(source_url)s, %(channel)s, %(city)s, %(model)s,
+                %(city_parsed)s, %(has_registration)s, %(reg_link)s, %(metro)s, %(date_end)s, %(free_dates)s, %(date_start_inferred)s)
+        ON CONFLICT (source_url) WHERE ignored_reason IS DISTINCT FROM 'manual' DO NOTHING
+        RETURNING id
+    ''', event)
+    row = c.fetchone()
+    new_id = row['id'] if row else None
+    if row and not event.get('date_end') and event.get('description') and city and str(event.get('location') or '').strip():
         c.execute('''
-            INSERT INTO events (title, date, time, is_free, for_children, format, category_l1_arr, category_l2_arr,
-                                description, location, address, price, source_url, channel, city, model, city_parsed,
-                                has_registration, reg_link)
-            VALUES (%(title)s, %(date)s, %(time)s, %(is_free)s, %(for_children)s, %(format)s, %(category_l1_arr)s, %(category_l2_arr)s,
-                    %(description)s, %(location)s, %(address)s, %(price)s, %(source_url)s, %(channel)s, %(city)s, %(model)s,
-                    %(city_parsed)s, %(has_registration)s, %(reg_link)s)
-            ON CONFLICT (source_url) WHERE ignored_reason IS DISTINCT FROM 'manual' DO NOTHING
-            RETURNING id
-        ''', event)
-        row = c.fetchone()
-        new_id = row['id'] if row else None
-        if row and event.get('description') and city and str(event.get('location') or '').strip():
+            SELECT id FROM events 
+            WHERE date = %s AND date_end IS NULL
+            AND description IS NOT NULL
+            AND similarity(description, %s) > 0.95
+            AND lower(btrim(COALESCE(NULLIF(city_parsed->>0, ''), city))) = lower(btrim(%s))
+            AND lower(btrim(location)) = lower(btrim(%s))
+            AND EXISTS (SELECT 1 FROM bot_settings WHERE key='dup_auto' AND lower(value) IN ('on','true','1','yes','all'))
+            AND id != %s AND split_part(source_url, '#', 1) <> split_part(%s, '#', 1)
+            AND (COALESCE(is_ignored, false) = false OR ignored_reason = 'queue')
+            LIMIT 1
+        ''', (event.get('date'), event.get('description'), city, event.get('location'), new_id, event.get('source_url')))
+        duplicate = c.fetchone()
+        if duplicate:
             c.execute('''
-                SELECT id FROM events 
-                WHERE date = %s 
-                AND description IS NOT NULL
-                AND similarity(description, %s) > 0.95
-                AND lower(btrim(COALESCE(NULLIF(city_parsed->>0, ''), city))) = lower(btrim(%s))
-                AND lower(btrim(location)) = lower(btrim(%s))
-                AND EXISTS (SELECT 1 FROM bot_settings WHERE key='dup_auto' AND lower(value) IN ('on','true','1','yes'))
-                AND id != %s
-                AND (COALESCE(is_ignored, false) = false OR ignored_reason = 'queue')
-                LIMIT 1
-            ''', (event.get('date'), event.get('description'), city, event.get('location'), new_id))
-            duplicate = c.fetchone()
-            if duplicate:
-                c.execute('''
-                    UPDATE events SET is_ignored = true, ignored_reason = 'duplicate'
-                    WHERE id = %s
-                ''', (new_id,))
-                logging.info(f"Дубликат помечен: id={new_id}, оригинал id={duplicate['id']}")
-                new_id = None  # already hidden by the old 0.95 check — nothing for dedup.py to do
+                UPDATE events SET is_ignored = true, ignored_reason = 'duplicate'
+                WHERE id = %s
+            ''', (new_id,))
+            logging.info(f"Дубликат помечен: id={new_id}, оригинал id={duplicate['id']}")
+            new_id = None  # already hidden by the old 0.95 check — nothing for dedup.py to do
+    return new_id
+
+
+def save_post_events(channel, message_id, events):
+    """Save all items and the completion marker in the same transaction."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO processed_posts (channel,message_id) VALUES (%s,%s)
+                    ON CONFLICT DO NOTHING RETURNING message_id""", (channel, message_id))
+        if not cur.fetchone():
+            conn.rollback()
+            return []
+        rows = [(_store_event(cur, event), event) for event in events]
         conn.commit()
-        conn.close()
-        return new_id
-    except Exception as e:
-        logging.error(f"save_event error: {e}")
+        return rows
+    except Exception:
         conn.rollback()
-        conn.close()
         raise
+    finally:
+        conn.close()
+
+
+def save_event(event):
+    conn = get_conn()
+    try:
+        row = _store_event(conn.cursor(), event)
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 
 def log_parse(channel: str, post_id: str, model: str, fallback: bool, success: bool, error: str = None, category_l1_arr: list = [], category_l2_arr: list = [], stage: str = 'analyze', qualified=None, metrics_version=0):
     conn = get_conn()
@@ -383,7 +439,9 @@ def get_dup_settings() -> dict:
             out['old_ai_budget'] = max(0, int(raw.get('dup_old_ai_budget', DUP_DEFAULTS['dup_old_ai_budget'])))
         except ValueError:
             pass
-        out['auto'] = raw.get('dup_auto', 'off').lower() in ('1', 'on', 'true', 'yes')
+        auto_mode = raw.get('dup_auto', 'off').lower()
+        out['auto'] = auto_mode in ('1', 'on', 'true', 'yes')
+        out['auto_all'] = auto_mode == 'all'
         if out['lo'] > out['hi']:
             out['lo'] = out['hi']
         return out
@@ -547,7 +605,7 @@ def find_dup_candidates(event_id: int, limit: int, min_score: float,
         c.execute(f"""
             WITH me AS (
                 SELECT e.id,
-                       e.date,
+                       e.date, e.date_end,
                        COALESCE(NULLIF(e.city_parsed->>0, ''), NULLIF(e.city, '')) AS city,
                        NULLIF(e.time, '') AS tm,
                        split_part(COALESCE(e.source_url, ''), '#', 1) AS post_url,
@@ -599,7 +657,7 @@ def find_dup_candidates(event_id: int, limit: int, min_score: float,
              LEFT JOIN event_vectors v ON v.event_id = e.id
             CROSS JOIN me
             WHERE e.id <> me.id
-              AND e.date = me.date
+              AND e.date = me.date AND me.date_end IS NULL AND e.date_end IS NULL
               AND COALESCE(NULLIF(e.city_parsed->>0, ''), NULLIF(e.city, '')) IS NOT DISTINCT FROM me.city
               AND (COALESCE(e.is_ignored, false) = false OR e.ignored_reason = 'queue')
               AND (NULLIF(e.time, '') IS NULL OR me.tm IS NULL OR NULLIF(e.time, '') = me.tm)
@@ -860,6 +918,25 @@ def record_not_dup(day: str, city, a_id: int, b_id: int, why: str) -> bool:
         conn.close()
 
 
+def _hide_dup_group(c, group_id: int, keep_id: int) -> int:
+    c.execute("""
+        UPDATE events SET is_ignored = true, ignored_reason = 'duplicate', dup_of = %s
+        WHERE id IN (SELECT event_id FROM dup_group_items
+                     WHERE group_id = %s AND COALESCE(reason, '') <> 'excluded')
+          AND id <> %s
+          AND (COALESCE(is_ignored, false) = false OR ignored_reason = 'queue')
+        RETURNING id
+    """, (keep_id, group_id, keep_id))
+    hidden = [r['id'] for r in c.fetchall()]
+    if hidden:
+        c.execute("""
+            UPDATE dup_group_items SET hidden = true
+            WHERE group_id = %s AND event_id = ANY(%s)
+        """, (group_id, hidden))
+    c.execute("UPDATE dup_groups SET status = 'auto', decided_at = now() WHERE id = %s", (group_id,))
+    return len(hidden)
+
+
 def hide_losers(group_id: int) -> int:
     """Automatic mode only (bot_settings.dup_auto = on). Hides everyone in the group but the survivor.
     Hidden, not deleted: ignored_reason = 'duplicate' and dup_of points at the survivor."""
@@ -877,29 +954,37 @@ def hide_losers(group_id: int) -> int:
         keep_id = row['keep_id'] if row else None
         if not keep_id:
             return 0
-        c.execute("""
-            UPDATE events SET is_ignored = true, ignored_reason = 'duplicate', dup_of = %s
-            WHERE id IN (SELECT event_id FROM dup_group_items
-                         WHERE group_id = %s AND COALESCE(reason, '') <> 'excluded')
-              AND id <> %s
-              AND (COALESCE(is_ignored, false) = false OR ignored_reason = 'queue')
-            RETURNING id
-        """, (keep_id, group_id, keep_id))
-        hidden = [r['id'] for r in c.fetchall()]
-        if hidden:
-            c.execute("""
-                UPDATE dup_group_items SET hidden = true
-                WHERE group_id = %s AND event_id = ANY(%s)
-            """, (group_id, hidden))
-        c.execute("""
-            UPDATE dup_groups SET status = 'auto', decided_at = now() WHERE id = %s
-        """, (group_id,))
+        hidden = _hide_dup_group(c, group_id, keep_id)
         conn.commit()
-        return len(hidden)
+        return hidden
     except Exception as e:
         conn.rollback()
         logging.error(f"hide_losers error (group {group_id}): {e}")
         return 0
+    finally:
+        conn.close()
+
+
+def auto_approve_waiting_dup_groups() -> int:
+    """Approve today's and future waiting groups using their saved winner."""
+    conn = get_conn()
+    try:
+        c = conn.cursor()
+        c.execute(f"""
+            SELECT id, keep_id FROM dup_groups
+            WHERE status = 'wait' AND day >= {_TODAY_MSK} AND keep_id IS NOT NULL
+              AND EXISTS (SELECT 1 FROM bot_settings WHERE key = 'dup_auto' AND value = 'all')
+            ORDER BY day, id
+            FOR UPDATE SKIP LOCKED
+        """)
+        groups = c.fetchall()
+        for group in groups:
+            _hide_dup_group(c, group['id'], group['keep_id'])
+        conn.commit()
+        return len(groups)
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

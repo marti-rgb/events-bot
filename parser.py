@@ -1,6 +1,6 @@
-# parser.py — v58
+# parser.py — v59
+# v59 (2026-12-13): Save all dated schedule entries before completing a post.
 # v58 (2026-12-02): Resume unread channels and apply the last valid stop tags.
-# v57 (2026-11-27): Continue channel traversal after Telegram read failures and report affected channels together.
 # Earlier versions: archive/versions_history.md.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
@@ -18,9 +18,11 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 import httpx
 from bs4 import BeautifulSoup
+import re
+import hashlib
 from analyzer import IncompleteEventError, analyze_post, screen_post
 from database import log_parse, start_parse_session, finish_parse_session, ParserPass
-from database import mark_post_processed, save_event, log_rejected_post
+from database import mark_post_processed, save_post_events, log_rejected_post
 from database import load_categories_db, save_categories_db
 import post_retries
 from database import get_setting, set_setting
@@ -269,7 +271,8 @@ async def parse_channel(client: httpx.AsyncClient, channel_config: dict, filter_
                 continue
 
         link_count = post['text'].lower().count('timepad') + post['text'].lower().count('bilet.mos')
-        if link_count >= 3:
+        dated_program = re.search(r'(?<!\d)\d{1,2}(?:[./]\d{1,2}|\s+(?:январ|феврал|марта|апрел|мая|июн|июл|август|сентябр|октябр|ноябр|декабр))', post['text'], re.I)
+        if link_count >= 3 and not dated_program:
             mark_post_processed(channel, int(msg_id))
             skipped += 1
             continue
@@ -348,43 +351,53 @@ async def parse_channel(client: httpx.AsyncClient, channel_config: dict, filter_
             mark_post_processed(channel, int(msg_id))
 
         if result and result.get('is_event') and result.get('date'):
-            event = {
-                'title': result.get('title'),
-                'date': result.get('date'),
-                'time': result.get('time'),
-                'is_free': result.get('is_free'),
-                'for_children': result.get('for_children', False),
-                'format': result.get('format', 'unknown'),
-                'description': result.get('description'),
-                'location': result.get('location'),
-                'city_parsed': result.get('city_parsed'),
-                'address': result.get('address'),
-                'price': result.get('price'),
-                'has_registration': result.get('has_registration') is True,
-                'reg_link': result.get('reg_link'),
-                'source_url': post['url'],
-                'channel': channel,
-                'city': channel_config.get('city', 'Москва'),
-                'category_l1_arr': result.get('category_l1_arr', []),
-                'category_l2_arr': result.get('category_l2_arr', []),
-                'model': result.get('model'),
-            }
-            new_event_id = save_event(event)  # v5: the id of the saved event, None if it was not saved
-            mark_post_processed(channel, int(msg_id))
-            if new_event_id:
-                if len(result.get('category_l1_arr', [])) >= 16:
-                    mark_post_processed(channel, int(msg_id))
-                    continue
-                saved += 1
-                logging.info(f"✅ {event['title']} | {event['date']} | @{channel}")
-                # patch 2 (v50): semantic duplicate check. Nothing is hidden while dup_auto is off —
-                # pairs are only put in the queue for the admin to confirm in the add-bot.
-                if dedup is not None:
-                    try:
-                        await dedup.process(new_event_id, event)
-                    except Exception as e:
-                        logging.error(f"Проверка дублей не прошла (мероприятие {new_event_id}): {e}")
-        
+            schedule = bool(result.get('events'))
+            entries = result.get('events') or [result]
+            events = []
+            for result in entries:
+                event = {
+                    'title': result.get('title'),
+                    'date': result.get('date'),
+                    'time': result.get('time'),
+                    'is_free': result.get('is_free'),
+                    'for_children': result.get('for_children', False),
+                    'format': result.get('format', 'unknown'),
+                    'description': result.get('description'),
+                    'location': result.get('location'),
+                    'city_parsed': result.get('city_parsed'),
+                    'address': result.get('address'),
+                    'metro': result.get('metro'),
+                    'date_end': result.get('date_end'),
+                    'date_start_inferred': bool(result.get('date_start_inferred')),
+                    'free_dates': result.get('free_dates') or [],
+                    'price': result.get('price'),
+                    'has_registration': result.get('has_registration') is True,
+                    'reg_link': result.get('reg_link'),
+                    'source_url': post['url'],
+                    'channel': channel,
+                    'city': channel_config.get('city', 'Москва'),
+                    'category_l1_arr': result.get('category_l1_arr', []),
+                    'category_l2_arr': result.get('category_l2_arr', []),
+                    'model': result.get('model'),
+                }
+                if schedule:
+                    identity = [event[key] or '' for key in ('date','time','title','location')]
+                    token = hashlib.sha256('\x1f'.join(identity).casefold().encode()).hexdigest()[:20]
+                    event['source_url'] += '#event-' + token
+                events.append(event)
+            for new_event_id, event in save_post_events(channel, int(msg_id), events):
+                if new_event_id:
+                    if len(event.get('category_l1_arr', [])) >= 16:
+                        continue
+                    saved += 1
+                    logging.info(f"✅ {event['title']} | {event['date']} | @{channel}")
+                    # patch 2 (v50): semantic duplicate check. Nothing is hidden while dup_auto is off —
+                    # pairs are only put in the queue for the admin to confirm in the add-bot.
+                    if dedup is not None:
+                        try:
+                            await dedup.process(new_event_id, event)
+                        except Exception as e:
+                            logging.error(f"Проверка дублей не прошла (мероприятие {new_event_id}): {e}")
         await asyncio.sleep(1.5)
     
     return fetched, processed, saved, skipped, error, deferred, read_error

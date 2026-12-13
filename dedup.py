@@ -1,6 +1,6 @@
-# dedup.py — v7
+# dedup.py — v8
+# v8 (2026-12-13): Approve all waiting duplicate groups after each check and report the decision count.
 # v7 (2026-12-01): Send matching registration or named-event candidates straight to manual review.
-# v6 — Bounded supplemental checks, manual approval and clear admin notifications.
 # Requires migration_20261109_dup_extra_review.sql. Updated 09.11.2026.
 # Earlier versions: archive/versions_history.md.
 #
@@ -456,6 +456,21 @@ def _review_note():
             f"\nПосмотреть и подтвердить: {DUP_SCREEN_LINK}")
 
 
+async def _report_auto_approval(notify):
+    approved = 0
+    try:
+        approved = db.auto_approve_waiting_dup_groups()
+    except Exception:
+        logging.exception("Automatic duplicate approval failed")
+        _problem('База', 'не удалось автоматически одобрить группы дублей')
+    if approved:
+        message = f"🧩 Автоматически одобрено групп дублей: {approved}."
+        logging.info(message)
+        await notify(message)
+    if PROBLEMS:
+        await notify("⚠️ Дубли: " + "\n".join(PROBLEMS))
+
+
 async def finish_run(notify):
     """Called once at the end of the parser run. Sends the summary and the problems, if any."""
     if not DUP_ON:
@@ -465,6 +480,9 @@ async def finish_run(notify):
     if _extra_ids:
         line += '\n' + _extra_report(extra_left)
     logging.info(line)
+    if settings().get('auto_all'):
+        await _report_auto_approval(notify)
+        return
     found = STATS['groups_new'] or STATS['groups_join'] or STATS['groups_merged']
     note = _review_note() if found or PROBLEMS else ''
     if PROBLEMS:
@@ -558,6 +576,9 @@ async def run_old(notify):
         extra_finished_now = extra_left == 0 and not db.get_setting('dup_extra_done', '')
         if extra_finished_now and not db.set_setting('dup_extra_done', time.strftime('%Y-%m-%d')):
             _problem('База', 'не удалось сохранить завершение дополнительной проверки')
+        if st.get('auto_all'):
+            await _report_auto_approval(notify)
+            return
         found = STATS['groups_new'] or STATS['groups_join'] or STATS['groups_merged']
         note = _review_note() if found or PROBLEMS else ''
         text = ''

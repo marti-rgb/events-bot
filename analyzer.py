@@ -1,6 +1,6 @@
-# analyzer.py — v53
+# analyzer.py — v54
+# v54 (2026-12-13): Parse scheduled entries, exhibition periods and metro stations.
 # v53 (2026-12-08): Classify open contests and giveaways by their participation deadline.
-# v52 (2026-12-02): Validate screen booleans and allow an empty subcategory list.
 # Earlier versions: archive/versions_history.md.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
@@ -37,7 +37,35 @@ def validate_analysis(data, source_text=None, published_date=''):
             raise ValueError('Invalid text: ' + key)
     raw_date = data.get('date')
     if data['is_event'] and source_text is not None:
-        data['date'] = validate_source_date(data, source_text, published_date)
+        exhibition = bool(data.get('date_end') or 'выставк' in (str(data.get('title') or '') + ' ' + source_text).casefold())
+        def exhibition_day(raw):
+            if not raw:
+                return None
+            day = date.fromisoformat(raw)
+            if published_date and has_explicit_calendar_day(source_text, day) and not re.search(rf'(?<!\d){day.year}(?!\d)', source_text):
+                published = date.fromisoformat(published_date)
+                day = day.replace(year=published.year + (day.month < published.month))
+            return day
+        end = exhibition_day(data['date_end']) if data.get('date_end') else None
+        if end and not has_explicit_calendar_day(source_text, end):
+            end = None
+        data['date_end'] = end.isoformat() if end else None
+        start = validate_source_date(data, source_text, published_date)
+        candidate = exhibition_day(data.get('date')) if exhibition else None
+        if candidate and has_explicit_calendar_day(source_text,candidate):
+            start = candidate.isoformat()
+        only_end = end and re.search(r'\b(?:до|по)\s+\d',source_text,re.I) and not re.search(r'\bс(?:о)?\s+\d',source_text,re.I)
+        data['date_start_inferred'] = bool(only_end and published_date and (not start or start in (published_date,end.isoformat())))
+        if data['date_start_inferred'] and published_date <= end.isoformat():
+            start = published_date
+        data['date'] = start
+        if start and end and end.isoformat() < start:
+            data['date_end'] = None
+        data['free_dates'] = sorted({d for d in data.get('free_dates') or []
+                                     if data['date_end'] and start and start <= d <= data['date_end']
+                                     and has_explicit_calendar_day(source_text, date.fromisoformat(d))})
+        metro = data.get('metro')
+        data['metro'] = metro.strip() if isinstance(metro, str) and metro.strip().casefold() in source_text.casefold() else None
         if data.get('is_contest_or_giveaway') is None and CONTEST_CATEGORY in (data.get('category_l1_arr') or []):
             data['is_contest_or_giveaway'] = True
         if data.get('is_contest_or_giveaway') is True:
@@ -88,7 +116,7 @@ def has_explicit_calendar_day(text, event_day):
                    r'август\w*|aug(?:ust)?', r'сентябр\w*|sep(?:tember)?', r'октябр\w*|oct(?:ober)?',
                    r'ноябр\w*|nov(?:ember)?', r'декабр\w*|dec(?:ember)?')
     month_name = month_names[event_day.month - 1]
-    day_pair = r'(?:\s*(?:[-–—,]|\bи\b)\s*\d{1,2})?'
+    day_pair = r'(?:\s*(?:[-–—,]|\bи\b|\bпо\b|\bдо\b)\s*\d{1,2})?'
     return event_day.isoformat() in text or bool(re.search(
         rf'(?<!\d)0?{event_day.day}(?:[./-]0?{event_day.month}(?!\d)|{day_pair}\s+(?:{month_name})\b)'
         rf'|\b(?:{month_name})\s+0?{event_day.day}(?!\d)',
@@ -422,7 +450,7 @@ async def screen_post(text: str, *, attempts=None) -> tuple[bool, str | None]:
     Вторым значением None — если не ответила ни одна модель."""
     if not text or len(text.strip()) < 20:
         return False, 'local/too-short'
-    prompt = SCREEN_PROMPT.format(text=text[:2000])
+    prompt = SCREEN_PROMPT.format(text=text[:4096]) + "\nРасписание с названиями и датами нескольких событий и выставка с датой окончания подходят."
 
     last_rate_err = None
     for attempt in (1, 2):
@@ -484,7 +512,7 @@ async def analyze_post(text: str, post_date: str = '', categories: dict = {}, po
     post_year = post_date[:4] if post_date and len(post_date) >= 4 and post_date[:4].isdigit() else 'неизвестен'
 
     post_links = post_links or {}
-    post_text = text[:3000]
+    post_text = text[:4096]
     if post_links:
         post_text += '\n\nСсылки из поста (URL → текст ссылки):\n' + json.dumps(post_links, ensure_ascii=False)
     prompt = PROMPT_TEMPLATE.format(
@@ -506,7 +534,8 @@ async def analyze_post(text: str, post_date: str = '', categories: dict = {}, po
         'Одно лишь расписание часов или «каждое воскресенье» — без даты. Оставь date = null.'
     )
 
-    max_tokens = 6000 if ANALYZE_THINKING else 2000
+    prompt += "\n" + 'Для расписания с несколькими названными событиями верни JSON-массив объектов в порядке поста. Для каждого нужны название и конкретная дата, допускается общий заголовок дня. Переноси только общие для пункта условия, адрес и цену. Для одного события верни обычный объект. Для непрерывной выставки верни один объект с date и date_end в YYYY-MM-DD. Если указано только «до», началом считай дату поста, если месяцы предстоящей выставки раньше месяца поста, используй следующий год. Если есть только дата открытия, date_end=null. free_dates — массив явно указанных бесплатных дат внутри периода. При платном обычном входе сохрани обычную цену и is_free=false. metro — только прямо названная станция без префикса, address — улица и дом. Для отсутствующих полей используй null или пустой массив.'
+    max_tokens = 6000
     last_rate_err = None
 
     for attempt in (1, 2):
@@ -533,41 +562,56 @@ async def analyze_post(text: str, post_date: str = '', categories: dict = {}, po
                         raw = raw[4:]
 
                 data = json.loads(raw.strip())
-                if isinstance(data, list):
-                    data = data[0] if data else None
-                data = validate_analysis(data, text[:3000], post_date)
-                reg_link = (data.get('reg_link') or '').strip()
-                data['reg_link'] = reg_link if reg_link in post_links else None
-                if data['reg_link'] is None:
-                    candidates = [url for url, label in post_links.items() if label.strip().casefold() == 'регистрация']
-                    if len(candidates) == 1:
-                        data['reg_link'] = candidates[0]
-                data['has_registration'] = data.get('has_registration') is True or data['reg_link'] is not None
-                if data and isinstance(data.get('category_l2_arr'), list):
-                    data['category_l2_arr'] = [x.lower() for x in data['category_l2_arr']]
-                if data and categories:
-                    valid_l2 = [l2.lower() for l1_vals in categories.values() for l2 in l1_vals]
-                    data['category_l2_arr'] = [x for x in (data.get('category_l2_arr') or []) if x in valid_l2]
-                if data and categories:
-                    # patch 2, 3 (v45): fit to the справочник; nothing fitted for an event -> the AI picks by meaning
-                    valid_l1 = list(categories.keys())
-                    if data['is_event'] and data.get('is_contest_or_giveaway') is True and CONTEST_CATEGORY in categories:
-                        data['category_l1_arr'] = [CONTEST_CATEGORY]
-                        data['category_l2_arr'] = []
-                    fitted, left = _fit_l1(data.get('category_l1_arr'), valid_l1)
-                    data['category_l1_arr'] = fitted
-                    if not fitted and data.get('is_event'):
-                        picked = _pick_l1(text, data, valid_l1, attempts)
-                        if picked is None:
-                            _model_attempt(attempts, model_used, 'Нет подтверждённого раздела справочника')
-                            logging.warning(f"{model_used}: категория {left} не из справочника, повторный запрос не ответил — пост повторится в следующем прогоне")
-                            return None
-                        data['category_l1_arr'] = picked
-                        logging.info(f"Категория выбрана повторным запросом: {left} → {picked}")
-                if data and not data.get('category_l1_arr'):
-                    data['is_event'] = False
-                if data:
-                    data['model'] = model_used
+                items = data if isinstance(data, list) else [data]
+                valid = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError('Invalid event object')
+                    if len(items) > 1 and not (item.get('title') and item.get('date')):
+                        continue
+                    try:
+                        data = validate_analysis(item, text[:4096], post_date)
+                    except IncompleteEventError:
+                        if len(items) == 1:
+                            raise
+                        continue
+                    reg_link = (data.get('reg_link') or '').strip()
+                    data['reg_link'] = reg_link if reg_link in post_links else None
+                    if data['reg_link'] is None and len(items) == 1:
+                        candidates = [url for url, label in post_links.items() if label.strip().casefold() == 'регистрация']
+                        if len(candidates) == 1:
+                            data['reg_link'] = candidates[0]
+                    data['has_registration'] = data.get('has_registration') is True or data['reg_link'] is not None
+                    if data and isinstance(data.get('category_l2_arr'), list):
+                        data['category_l2_arr'] = [x.lower() for x in data['category_l2_arr']]
+                    if data and categories:
+                        valid_l2 = [l2.lower() for l1_vals in categories.values() for l2 in l1_vals]
+                        data['category_l2_arr'] = [x for x in (data.get('category_l2_arr') or []) if x in valid_l2]
+                    if data and categories:
+                        # patch 2, 3 (v45): fit to the справочник; nothing fitted for an event -> the AI picks by meaning
+                        valid_l1 = list(categories.keys())
+                        if data['is_event'] and data.get('is_contest_or_giveaway') is True and CONTEST_CATEGORY in categories:
+                            data['category_l1_arr'] = [CONTEST_CATEGORY]
+                            data['category_l2_arr'] = []
+                        fitted, left = _fit_l1(data.get('category_l1_arr'), valid_l1)
+                        data['category_l1_arr'] = fitted
+                        if not fitted and data.get('is_event'):
+                            picked = _pick_l1(data.get("description") or data.get("title") or text, data, valid_l1, attempts)
+                            if picked is None:
+                                _model_attempt(attempts, model_used, 'Нет подтверждённого раздела справочника')
+                                logging.warning(f"{model_used}: категория {left} не из справочника, повторный запрос не ответил — пост повторится в следующем прогоне")
+                                return None
+                            data['category_l1_arr'] = picked
+                            logging.info(f"Категория выбрана повторным запросом: {left} → {picked}")
+                    if data and not data.get('category_l1_arr'):
+                        data['is_event'] = False
+                    if data:
+                        data['model'] = model_used
+                    if data.get('is_event'):
+                        valid.append(data)
+                data = dict(valid[0]) if valid else {'is_event': False, 'model': model_used}
+                if len(items) > 1 and valid:
+                    data['events'] = valid
                 _model_attempt(attempts, model_used, 'Ответ прошёл проверку')
                 logging.info(f"{model_used}: {data}")
                 return data
