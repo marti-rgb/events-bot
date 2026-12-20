@@ -1,6 +1,7 @@
-# post_retries.py — v2, 2026-11-27
+# post_retries.py — v3, 2026-12-20
+# v3: Claim one-time save-error notices without stopping automatic retries.
 # v2: Save retry progress per pass and claim one-time Telegram notices.
-# v1: Persist unfinished posts and report the outcomes of real parser attempts.
+# Earlier versions: archive/versions_history.md.
 import json
 from contextlib import closing
 from datetime import datetime, timezone
@@ -53,10 +54,34 @@ def finish_retry(channel, post_id, status, stage, reason, attempts, pass_key=Non
             UPDATE public.parser_post_retries
             SET status = %s, stage = %s, reason = %s, attempts = %s::jsonb,
                 retry_at = %s, retry_count = retry_count + 1, updated_at = now(),
-                last_retry_pass = coalesce(%s, last_retry_pass)
+                last_retry_pass = coalesce(%s, last_retry_pass),
+                review_notified_at = CASE WHEN stage = %s THEN review_notified_at ELSE NULL END
             WHERE channel = %s AND post_id = %s AND status != 'resolved'
         ''', (status, stage, reason, json.dumps(attempts, ensure_ascii=False), ready_at,
-              pass_key, channel, str(post_id)))
+              pass_key, stage, channel, str(post_id)))
+
+
+def claim_save_notice(channel, post_id):
+    with closing(get_conn()) as conn, conn, conn.cursor() as cursor:
+        cursor.execute('''
+            UPDATE public.parser_post_retries
+            SET review_notified_at = clock_timestamp()
+            WHERE channel = %s AND post_id = %s AND status = 'pending' AND stage = 'save'
+              AND review_notified_at IS NULL
+            RETURNING review_notified_at
+        ''', (channel, str(post_id)))
+        row = cursor.fetchone()
+        return row['review_notified_at'] if row else None
+
+
+def release_save_notice(channel, post_id, stamp):
+    with closing(get_conn()) as conn, conn, conn.cursor() as cursor:
+        cursor.execute('''
+            UPDATE public.parser_post_retries
+            SET review_notified_at = NULL
+            WHERE channel = %s AND post_id = %s AND status = 'pending' AND stage = 'save'
+              AND review_notified_at = %s
+        ''', (channel, str(post_id), stamp))
 
 
 def pass_state(scope):

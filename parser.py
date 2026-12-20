@@ -1,6 +1,6 @@
-# parser.py — v59
+# parser.py — v60
+# v60 (2026-12-20): Defer failed saves and continue the remaining posts.
 # v59 (2026-12-13): Save all dated schedule entries before completing a post.
-# v58 (2026-12-02): Resume unread channels and apply the last valid stop tags.
 # Earlier versions: archive/versions_history.md.
 # История версий (старше двух последних) — в versions_history.md
 # Переменные в GitHub → Settings → Variables:
@@ -216,6 +216,34 @@ def _hold_post(channel, post_id, stage, reason, attempts, replay, *, incomplete=
         post_retries.defer_post(channel, post_id, stage, reason, attempts)
 
 
+def _save_failure_reason(exc):
+    detail = ' '.join(str(exc).split())
+    return (f'{type(exc).__name__}: {detail}' if detail else type(exc).__name__)[:1200]
+
+
+async def _notify_save_error(channel, post_id, reason):
+    try:
+        stamp = post_retries.claim_save_notice(channel, post_id)
+    except Exception as exc:
+        logging.error('Не удалось отметить уведомление о сохранении @%s/%s: %s', channel, post_id, exc)
+        return
+    if stamp is None:
+        return
+    text = (f'⚠️ Не удалось сохранить пост\n@{channel}\n'
+            f'https://t.me/{channel}/{post_id}\nПричина: {reason}')
+    try:
+        delivered = await notify(text)
+    except Exception as exc:
+        # Delivery is uncertain: keep the claim so a retry cannot send a duplicate.
+        logging.error('Не удалось отправить ошибку сохранения @%s/%s: %s', channel, post_id, exc)
+        return
+    if delivered is False:
+        try:
+            post_retries.release_save_notice(channel, post_id, stamp)
+        except Exception as exc:
+            logging.error('Не удалось освободить уведомление о сохранении @%s/%s: %s', channel, post_id, exc)
+
+
 async def parse_channel(client: httpx.AsyncClient, channel_config: dict, filter_keywords: list = [], categories: dict = {}, stop_tags: list = [], *, replay_post=None, replay_attempts=None, retry_pass=None):
     channel = channel_config['channel']
     exclude_ids = [str(i) for i in channel_config.get('exclude_threads', [])]
@@ -385,7 +413,23 @@ async def parse_channel(client: httpx.AsyncClient, channel_config: dict, filter_
                     token = hashlib.sha256('\x1f'.join(identity).casefold().encode()).hexdigest()[:20]
                     event['source_url'] += '#event-' + token
                 events.append(event)
-            for new_event_id, event in save_post_events(channel, int(msg_id), events):
+            try:
+                saved_rows = save_post_events(channel, int(msg_id), events)
+            except Exception as exc:
+                reason = _save_failure_reason(exc)
+                post_url = post['url']
+                _hold_post(channel, msg_id, 'save', reason, attempts,
+                           replay_post is not None, pass_key=retry_pass)
+                error += 1
+                logging.error('Не удалось сохранить @%s/%s: %s', channel, msg_id, reason)
+                try:
+                    log_parse(channel=channel, post_id=str(msg_id), model=None, fallback=False,
+                              success=False, error=f'{reason}. {post_url}', stage='save', metrics_version=1)
+                except Exception as log_exc:
+                    logging.error('Не удалось записать ошибку сохранения @%s/%s: %s', channel, msg_id, log_exc)
+                await _notify_save_error(channel, msg_id, reason)
+                continue
+            for new_event_id, event in saved_rows:
                 if new_event_id:
                     if len(event.get('category_l1_arr', [])) >= 16:
                         continue
