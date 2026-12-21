@@ -1,4 +1,5 @@
-# dedup.py — v8
+# dedup.py — v9
+# v9 (2026-12-21): Skip Groq for the rest of a run after its daily request limit is exhausted.
 # v8 (2026-12-13): Approve all waiting duplicate groups after each check and report the decision count.
 # v7 (2026-12-01): Send matching registration or named-event candidates straight to manual review.
 # Requires migration_20261109_dup_extra_review.sql. Updated 09.11.2026.
@@ -118,6 +119,7 @@ _last_judge_at = 0.0
 _extra_ids = set()     # current parser pass only; durable progress lives in events
 _attempted_pairs = set()
 _judge_paused = False
+_groq_daily_limit = False
 
 
 def _problem(kind: str, text: str):
@@ -215,9 +217,10 @@ async def embed(texts: list[str]) -> list[list[float]] | None:
 
 def _ask_judge(a: dict, b: dict):
     """Returns (same: bool, why: str, model: str) or (None, '', '') if no model answered."""
+    global _groq_daily_limit
     prompt = JUDGE_PROMPT % {'a': judge_text(a), 'b': judge_text(b)}
     for provider, client, model in JUDGE_CHAIN:
-        if client is None:
+        if client is None or (provider == 'groq' and _groq_daily_limit):
             continue
         try:
             response = _chat(provider, client, model, prompt, JUDGE_MAX_TOKENS, 0.0, False)
@@ -234,6 +237,11 @@ def _ask_judge(a: dict, b: dict):
             return same, why, name
         except Exception as e:
             logging.warning(f"Дедуп, судья {provider}/{model} не ответил: {e}")
+            if provider == 'groq' and getattr(e, 'status_code', None) == 429:
+                message = str(e).lower()
+                if 'requests per day' in message or 'rate_limit_exceeded' in message:
+                    _groq_daily_limit = True
+                    logging.info('Дедуп: дневная норма Groq исчерпана; до конца запуска используем запасные модели')
             continue
     _problem('Судья', 'ни одна модель не ответила на вопрос о дубле — пары ждут следующего прогона')
     return None, '', ''
