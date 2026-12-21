@@ -1,12 +1,10 @@
 name: Dedup Old Events
-# ВЕРСИЯ v2 — 22.10.2026
+# ВЕРСИЯ v3 — 21.12.2026
+# v3 — do not start after a failed or cancelled parser; manual runs remain available.
 # v2 — task 56: started by the END of «Parse Events», not by the clock. The old 10:00 UTC was chosen so the parser
-#      would surely be over — but its own two runs share one concurrency group, so the 02:00 run only starts when
-#      the 01:00 one is finished (an hour or two later), and GitHub adds its own queue delay on top: on 22.10 the
-#      scheduled parser runs began at 05:33 and 07:05 UTC. Any fixed hour can therefore land inside a parser run,
-#      and the check would then read a base being written to. workflow_run has no such problem: it fires whenever
-#      the parser actually finished, early or late. It fires after a failed run too — checking old events still
-#      makes sense. «Run workflow» starts it by hand as before. Same secrets, nothing new.
+#      would surely be over, but any fixed hour could land inside a parser run. workflow_run starts it whenever
+#      the parser actually finishes, early or late. Since v3 only a successful parser starts the automatic check;
+#      a failed or cancelled parser is skipped. «Run workflow» starts it by hand as before. Same secrets, nothing new.
 # v1 — task 56: daily duplicate check of old events (dedup_old.py → dedup.run_old). Ran at 10:00 UTC = 13:00 МСК.
 #      DUP_ON=0 turns it off together with the parser's check.
 on:
@@ -16,6 +14,7 @@ on:
   workflow_dispatch:
 jobs:
   dedup-old:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     concurrency:
