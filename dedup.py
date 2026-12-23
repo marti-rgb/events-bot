@@ -1,7 +1,6 @@
-# dedup.py — v9
+# dedup.py — v10
+# v10 (2026-12-23): Report remaining duplicate checks and approvals after each automatic run.
 # v9 (2026-12-21): Skip Groq for the rest of a run after its daily request limit is exhausted.
-# v8 (2026-12-13): Approve all waiting duplicate groups after each check and report the decision count.
-# v7 (2026-12-01): Send matching registration or named-event candidates straight to manual review.
 # Requires migration_20261109_dup_extra_review.sql. Updated 09.11.2026.
 # Earlier versions: archive/versions_history.md.
 #
@@ -465,16 +464,33 @@ def _review_note():
 
 
 async def _report_auto_approval(notify):
-    approved = 0
+    approved = None
     try:
         approved = db.auto_approve_waiting_dup_groups()
     except Exception:
         logging.exception("Automatic duplicate approval failed")
         _problem('База', 'не удалось автоматически одобрить группы дублей')
-    if approved:
-        message = f"🧩 Автоматически одобрено групп дублей: {approved}."
-        logging.info(message)
-        await notify(message)
+    approved_text = str(approved) if approved is not None else "не удалось одобрить"
+    message = f"🧩 Автоматически одобрено групп дублей: {approved_text}."
+    try:
+        old_left = db.count_old_unchecked()
+        extra_left = db.count_extra_unchecked()
+        waiting = db.count_waiting_dup_groups()
+        if old_left is None:
+            raise RuntimeError("Could not count remaining normal checks")
+        message += (f"\nОсталось карточек для основной проверки: {old_left}."
+                    f"\nОсталось карточек для дополнительной проверки: {extra_left}."
+                    f"\nГрупп ожидают одобрения: {waiting}.")
+        if approved is None or old_left or extra_left or waiting:
+            message += "\n🔄 Требуется повторный запуск."
+        else:
+            message += "\n✅ Проверка дублей завершена."
+    except Exception:
+        logging.exception("Could not count remaining duplicate checks")
+        _problem('Остаток', 'не удалось посчитать оставшиеся проверки и группы')
+        message += "\n⚠️ Не удалось определить, нужен ли повторный запуск."
+    logging.info(message)
+    await notify(message)
     if PROBLEMS:
         await notify("⚠️ Дубли: " + "\n".join(PROBLEMS))
 
